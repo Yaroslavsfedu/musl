@@ -126,8 +126,18 @@ bytes {0x00, 0x80, 0xff, 0x5a} with canaries and int truncation,
 memcmp single-byte differences at every position (exact unsigned
 result, incl. 0x00-vs-0xff and 0x7f-vs-0x80 sign pairs), and buffers
 flush against `PROT_NONE` guard pages on both sides for all four
-functions. It prints a PASS line with the total test count and
-exits non-zero on the first failure.
+functions. For the `str*` functions it additionally covers all
+lengths 0..4096 x offsets 0..63, `strnlen`/`strncmp` limit
+accounting (n = 0, below/at/above the string, SIZE_MAX), `strchr`
+absent/present/`'\0'`/truncating probes, `strcmp`/`strncmp`
+mismatches at every position with exact unsigned-char differences
+and sign-boundary pairs, and strings flush against the guard pages
+with the terminator as the last mapped byte — for
+`strcmp`/`strncmp` all length pairs to 130, i.e. every
+offset-residue combination, so neither side may read into the next
+page before a difference, terminator, or the `n` limit is reached.
+It prints a PASS line with the total test count and exits non-zero
+on the first failure.
 
 ## Exhaustive math verification (`stress_math.c`)
 

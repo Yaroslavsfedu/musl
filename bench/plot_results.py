@@ -7,6 +7,8 @@ Outputs in <output-dir>:
   memory_memcpy.png, memory_memset.png, memory_memmove.png,
   memory_memcmp.png   GB/s (median) vs size, log2 x-axis, aligned and
                       unaligned(+3) side by side, one line per config
+  string_strlen.png, string_strcmp.png
+                      same layout over string lengths 16..4096
   math.png            grouped bars, cycles/op (median) per math func
   summary.md          Markdown tables with speedup factors
                       (speedup > 1 means the fork is faster)
@@ -32,8 +34,10 @@ CONFIG_STYLE = {
     "fork-O3v3": {"color": "#d62728", "marker": "D", "linestyle": "-"},
 }
 MEM_FUNCS = ["memcpy", "memset", "memmove", "memcmp"]
+STR_FUNCS = ["strlen", "strcmp"]
 MATH_FUNCS = ["expf", "tanhf", "logf", "sqrtf", "sinf", "cosf"]
 SIZES = [16, 64, 256, 1024, 4096, 65536, 1048576]
+STR_SIZES = [16, 64, 256, 4096]
 
 
 def load_configs(path):
@@ -59,7 +63,7 @@ def index(results, category):
     for r in results:
         if r.get("category") != category:
             continue
-        if category == "memory":
+        if category in ("memory", "string"):
             key = (r["func"], r["size"], r["align"])
         else:
             key = r["func"]
@@ -72,15 +76,22 @@ def style_for(label):
         label, {"color": "#9467bd", "marker": "x", "linestyle": ":"})
 
 
-def plot_memory(configs, outdir):
-    indexed = {c["config"]: index(c["results"], "memory") for c in configs}
-    for func in MEM_FUNCS:
+def plot_sized(configs, outdir, category, funcs, sizes, prefix, title):
+    indexed = {c["config"]: index(c["results"], category) for c in configs}
+    present = [f for f in funcs
+               if any(f == key[0]
+                      for c in configs
+                      for key in indexed.get(c["config"], {}))]
+    if not present:
+        print(f"no {category} results, skipping {prefix} plots")
+        return
+    for func in present:
         fig, axes = plt.subplots(1, 2, figsize=(11, 4.2), sharey=True)
         for ax, align in zip(axes, ["aligned", "unaligned+3"]):
             for cfg in configs:
                 label = cfg["config"]
                 xs, ys = [], []
-                for size in SIZES:
+                for size in sizes:
                     r = indexed.get(label, {}).get((func, size, align))
                     if r is not None:
                         xs.append(math.log2(size))
@@ -91,22 +102,32 @@ def plot_memory(configs, outdir):
                             color=st["color"], marker=st["marker"],
                             linestyle=st["linestyle"])
             ax.set_xscale("linear")
-            ax.set_xticks([math.log2(s) for s in SIZES])
-            ax.set_xticklabels([str(s) for s in SIZES], rotation=45)
+            ax.set_xticks([math.log2(s) for s in sizes])
+            ax.set_xticklabels([str(s) for s in sizes], rotation=45)
             ax.set_xlabel("size (bytes, log2 axis)")
             ax.set_title(f"{func} ({align})")
             ax.grid(True, alpha=0.3)
         axes[0].set_ylabel("GB/s (median, rdtscp)")
-        fig.suptitle(f"musl memory benchmarks: {func}")
+        fig.suptitle(f"{title}: {func}")
         fig.tight_layout()
         handles, labels = axes[0].get_legend_handles_labels()
         if handles:
             fig.legend(handles, labels, loc="upper center", ncol=4,
                        bbox_to_anchor=(0.5, -0.02))
-        path = outdir / f"memory_{func}.png"
+        path = outdir / f"{prefix}_{func}.png"
         fig.savefig(path, dpi=150, bbox_inches="tight")
         plt.close(fig)
         print(f"wrote {path}")
+
+
+def plot_memory(configs, outdir):
+    plot_sized(configs, outdir, "memory", MEM_FUNCS, SIZES,
+               "memory", "musl memory benchmarks")
+
+
+def plot_string(configs, outdir):
+    plot_sized(configs, outdir, "string", STR_FUNCS, STR_SIZES,
+               "string", "musl string benchmarks")
 
 
 def plot_math(configs, outdir):
@@ -163,6 +184,7 @@ def speedup_cycles(stock_cyc, fork_cyc):
 def build_summary(configs):
     labels = [c["config"] for c in configs]
     mem = {c["config"]: index(c["results"], "memory") for c in configs}
+    str_idx = {c["config"]: index(c["results"], "string") for c in configs}
     math_idx = {c["config"]: index(c["results"], "math") for c in configs}
     first = configs[0] if configs else {}
 
@@ -196,6 +218,31 @@ def build_summary(configs):
                 vals = {}
                 for lab in labels:
                     r = mem.get(lab, {}).get((func, size, align))
+                    vals[lab] = r["gbps"] if r else None
+                if all(v is None for v in vals.values()):
+                    continue
+                sp_os = speedup_gbps(vals.get("fork-Os"), vals.get("stock-Os"))
+                sp_o3 = speedup_gbps(vals.get("fork-O3v3"),
+                                     vals.get("stock-O3v3"))
+                row = [func, str(size), align]
+                row += [fmt(vals.get(lab)) for lab in labels]
+                row += [fmt(sp_os) + ("x" if sp_os else ""),
+                        fmt(sp_o3) + ("x" if sp_o3 else "")]
+                lines.append("| " + " | ".join(row) + " |")
+    lines.append("")
+
+    # String table
+    lines.append("## String (GB/s, median)")
+    lines.append("")
+    hdr = ["func", "size", "align"] + labels + ["speedup-Os", "speedup-O3v3"]
+    lines.append("| " + " | ".join(hdr) + " |")
+    lines.append("| " + " | ".join("---" for _ in hdr) + " |")
+    for func in STR_FUNCS:
+        for size in STR_SIZES:
+            for align in ["aligned", "unaligned+3"]:
+                vals = {}
+                for lab in labels:
+                    r = str_idx.get(lab, {}).get((func, size, align))
                     vals[lab] = r["gbps"] if r else None
                 if all(v is None for v in vals.values()):
                     continue
@@ -247,6 +294,7 @@ def main(argv):
         return 1
 
     plot_memory(configs, outdir)
+    plot_string(configs, outdir)
     plot_math(configs, outdir)
 
     summary = build_summary(configs)

@@ -421,6 +421,114 @@ static void run_memory_benchmarks(FILE *out, double tsc_hz, int *first)
 }
 
 /* ------------------------------------------------------------------ */
+/* String benchmarks (strlen/strcmp over NUL-terminated buffers).     */
+/* ------------------------------------------------------------------ */
+
+static void bench_strlen(const unsigned char *s, int iters,
+			 uint64_t *sink, struct bench_out *res)
+{
+	double per_op[REPS];
+	/* Pure builtin like memcmp: indirect through a volatile
+	 * function pointer so the compiler cannot hoist the call
+	 * out of the loop (see bench_memcmp). */
+	typedef size_t (*strlen_fn)(const char *);
+	strlen_fn volatile fn = (strlen_fn)strlen;
+
+	for (int r = 0; r < REPS; r++) {
+		uint64_t t0 = bench_now();
+		for (int i = 0; i < iters; i++)
+			*sink += (uint64_t)fn((const char *)s);
+		uint64_t t1 = bench_now();
+		per_op[r] = (double)(t1 - t0) / (double)iters;
+	}
+	__asm__ volatile("" : "+r"(*sink) : : "memory");
+	res->cyc_min = min_of(per_op, REPS);
+	res->cyc_med = median_of(per_op, REPS);
+}
+
+static void bench_strcmp(const unsigned char *a, const unsigned char *b,
+			 int iters, uint64_t *sink, struct bench_out *res)
+{
+	double per_op[REPS];
+	typedef int (*strcmp_fn)(const char *, const char *);
+	strcmp_fn volatile fn = (strcmp_fn)strcmp;
+
+	for (int r = 0; r < REPS; r++) {
+		uint64_t t0 = bench_now();
+		for (int i = 0; i < iters; i++)
+			*sink += (uint64_t)(uint32_t)fn((const char *)a,
+							(const char *)b);
+		uint64_t t1 = bench_now();
+		per_op[r] = (double)(t1 - t0) / (double)iters;
+	}
+	__asm__ volatile("" : "+r"(*sink) : : "memory");
+	res->cyc_min = min_of(per_op, REPS);
+	res->cyc_med = median_of(per_op, REPS);
+}
+
+static void run_string_benchmarks(FILE *out, double tsc_hz, int *first)
+{
+	static const struct {
+		size_t n;
+		int iters;
+	} cases[] = {
+		{16, 2000000}, {64, 1000000}, {256, 400000}, {4096, 20000},
+	};
+	static const char *const fnames[] = { "strlen", "strcmp" };
+
+	for (unsigned ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+		size_t n = cases[ci].n;
+		int iters = cases[ci].iters;
+		for (int unaligned = 0; unaligned <= 1; unaligned++) {
+			unsigned char *s = src_buf + (unaligned ? 3 : 0);
+			unsigned char *d = dst_buf + (unaligned ? 3 : 0);
+			struct bench_out res;
+
+			/* string of length n: nonzero fill (1..251) +
+			 * terminator; dst mirrors src so strcmp
+			 * compares equal strings over the full length */
+			for (size_t i = 0; i < n; i++)
+				s[i] = (unsigned char)((i * 131u + 7u) % 251u + 1u);
+			s[n] = 0;
+			memcpy(d, s, n + 1);
+
+			/* honesty check: a wrong length/sign here
+			 * would silently corrupt the GB/s figures */
+			if (strlen((const char *)s) != n)
+				die("bench strlen self-check");
+			if (strcmp((const char *)s, (const char *)d) != 0)
+				die("bench strcmp self-check");
+
+			/* warmup (untimed): cache heating */
+			(void)strlen((const char *)s);
+			(void)strcmp((const char *)s, (const char *)d);
+
+			for (unsigned fi = 0; fi < 2; fi++) {
+				uint64_t sink = 0;
+				if (fi == 0)
+					bench_strlen(s, iters, &sink, &res);
+				else
+					bench_strcmp(s, d, iters, &sink, &res);
+
+				fprintf(out, "%s\n    {\"category\": \"string\", "
+					"\"func\": \"%s\", \"size\": %zu, "
+					"\"align\": \"%s\", "
+					"\"cycles_op_min\": %.3f, "
+					"\"cycles_op_median\": %.3f, "
+					"\"gbps\": %.3f, \"iters\": %d, "
+					"\"sink\": %llu}",
+					*first ? "" : ",", fnames[fi], n,
+					unaligned ? "unaligned+3" : "aligned",
+					res.cyc_min, res.cyc_med,
+					(double)n * tsc_hz / res.cyc_med / 1e9,
+					iters, (unsigned long long)sink);
+				*first = 0;
+			}
+		}
+	}
+}
+
+/* ------------------------------------------------------------------ */
 /* Math benchmarks.                                                    */
 /* ------------------------------------------------------------------ */
 #define MATH_N 65536
@@ -554,6 +662,7 @@ int main(int argc, char **argv)
 	fprintf(out, "  \"results\": [");
 
 	run_memory_benchmarks(out, tsc_hz, &first);
+	run_string_benchmarks(out, tsc_hz, &first);
 	run_math_benchmarks(out, tsc_hz, &first);
 
 	fprintf(out, "\n  ]\n}\n");

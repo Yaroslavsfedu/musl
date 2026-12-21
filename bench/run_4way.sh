@@ -138,9 +138,11 @@ build_and_bench() {
 	fi
 
 	# Linkage proof: musl-only symbol present, binary is static.
-	nm "$cdir/bench_runner" | grep -qw __libc_version \
+	# NB: no grep -q here: with pipefail, grep exiting on the first
+	# match SIGPIPEs nm/ldd and the pipeline spuriously "fails".
+	nm "$cdir/bench_runner" | grep -w __libc_version >/dev/null \
 		|| { echo "error: $label runner lacks musl __libc_version" >&2; exit 1; }
-	if ldd "$cdir/bench_runner" 2>/dev/null | grep -q "=>"; then
+	if ldd "$cdir/bench_runner" 2>/dev/null | grep "=>" >/dev/null; then
 		echo "error: $label runner is dynamically linked" >&2
 		exit 1
 	fi

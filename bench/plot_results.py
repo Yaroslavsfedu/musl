@@ -32,7 +32,7 @@ CONFIG_STYLE = {
     "fork-O3v3": {"color": "#d62728", "marker": "D", "linestyle": "-"},
 }
 MEM_FUNCS = ["memcpy", "memset", "memmove", "memcmp"]
-MATH_FUNCS = ["expf", "tanhf", "logf", "sqrtf", "sinf"]
+MATH_FUNCS = ["expf", "tanhf", "logf", "sqrtf", "sinf", "cosf"]
 SIZES = [16, 64, 256, 1024, 4096, 65536, 1048576]
 
 

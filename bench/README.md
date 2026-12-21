@@ -57,8 +57,9 @@ Outputs (`bench/results/`, git-ignored, uploaded as CI artifacts):
   unaligned (+3) — buffers are reused across iterations, so small
   sizes measure cache-resident throughput (identical method for all
   configs, which is what an A/B comparison needs).
-* Math: `expf`, `tanhf`, `logf`, `sqrtf`, `sinf` over 65536 floats
-  (deterministic range [-10, 10], resp. (0, 100] for `logf`/`sqrtf`).
+* Math: `expf`, `tanhf`, `logf`, `sqrtf`, `sinf`, `cosf` over
+  65536 floats (deterministic range [-10, 10], resp. (0, 100] for
+  `logf`/`sqrtf`).
 
 ## Why `-flto` is on the runner, not on musl
 
@@ -101,28 +102,39 @@ exits non-zero on the first failure.
 
 ## Exhaustive math verification (`stress_math.c`)
 
-`bench/stress_math.c` verifies `expf`/`tanhf` over **all 2^32
-float bit patterns** (attestation tool, not a CI test — a full
-run takes ~1 minute):
+`bench/stress_math.c` verifies `expf`, `tanhf`, `logf`, `sinf`,
+`cosf` and `sincosf` (both outputs) over **all 2^32 float bit
+patterns** (attestation tool, not a CI test — a full run with
+the six functions takes ~25 minutes):
 
 ```sh
 <prefix>/bin/musl-gcc -O2 -static -pthread -o stress_math bench/stress_math.c
 ./stress_math
 ```
 
-For every finite pattern it compares the result against the
-double-precision libm reference `exp((double)x)` /
-`tanh((double)x)` and measures the error as
+For every finite pattern it compares the result against a
+high-precision reference and measures the error as
 `|result - exact| / ulp_float(exact)` (spacing of floats around
-the correctly rounded value, `2^-149` in the subnormal range).
-It also checks the IEEE-754 specials: quiet NaN propagation,
-`expf(+Inf)=+Inf`, `expf(-Inf)=+0`, `tanhf(+-Inf)=+-1`,
-`expf(+-0)=1` and `tanhf(-0)=-0` sign preservation. The range
+the correctly rounded value, `2^-149` in the subnormal range):
+double-precision `exp`/`tanh` for `expf`/`tanhf`, long-double
+`logl` for `logf`, and for `sinf`/`cosf`/`sincosf` an exact
+argument reduction modulo pi/2 (512-bit fixed-point `2/pi`
+times the float significand gives the quadrant and remainder
+to ~100 bits for every finite input, including |x| up to
+3.4e38 where long double reduction is meaningless) followed
+by a double-double Taylor evaluation. It also checks the
+IEEE-754 specials: quiet NaN propagation, `expf(+Inf)=+Inf`,
+`expf(-Inf)=+0`, `tanhf(+-Inf)=+-1`, `expf(+-0)=1`,
+`tanhf(-0)=-0` sign preservation, `logf(+Inf)=+Inf`,
+`logf(+-0)=-Inf`, `logf(x<0)=NaN`, `sinf(+-0)=+-0`,
+`cosf(+-0)=1` and NaN results for `sinf`/`cosf`/`sincosf`
+of +-Inf. The range
 is split across threads (`STRESS_MATH_THREADS` overrides the
 count). Exit status is non-zero if any pattern reaches
 `>= 1.0` ULP error or a special case is mishandled; the
 measured maxima for the AVX2/FMA implementations are
-~0.50004 ULP (expf) and ~0.50008 ULP (tanhf).
+~0.50004 ULP (expf), ~0.50008 ULP (tanhf), ~0.50006 ULP
+(logf) and ~0.5022 ULP (sinf, cosf, both sincosf outputs).
 
 ## CI
 

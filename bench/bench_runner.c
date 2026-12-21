@@ -263,7 +263,8 @@ static void correctness_checks(void)
 
 	/* Math sanity: exact special values + one known constant. */
 	if (expf(0.0f) != 1.0f || logf(1.0f) != 0.0f || sqrtf(4.0f) != 2.0f
-	    || sinf(0.0f) != 0.0f || tanhf(0.0f) != 0.0f)
+	    || sinf(0.0f) != 0.0f || cosf(0.0f) != 1.0f
+	    || tanhf(0.0f) != 0.0f)
 		die("math special values");
 	if (fabsf(expf(1.0f) - 2.7182818f) > 1e-6f)
 		die("expf(1) inaccurate");
@@ -443,6 +444,7 @@ DEFINE_MATH_BENCH(tanhf_, tanhf(in[i]))
 DEFINE_MATH_BENCH(logf_, logf(in[i]))
 DEFINE_MATH_BENCH(sqrtf_, sqrtf(in[i]))
 DEFINE_MATH_BENCH(sinf_, sinf(in[i]))
+DEFINE_MATH_BENCH(cosf_, cosf(in[i]))
 
 typedef double (*math_fn)(const float *, size_t, int);
 
@@ -476,6 +478,7 @@ static void run_math_benchmarks(FILE *out, double tsc_hz, int *first)
 		{ "logf", bench_logf_, 1 },
 		{ "sqrtf", bench_sqrtf_, 1 },
 		{ "sinf", bench_sinf_, 0 },
+		{ "cosf", bench_cosf_, 0 },
 	};
 	double sink_total = 0.0;
 

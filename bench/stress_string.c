@@ -1,10 +1,14 @@
 /*
- * stress_string.c - hard correctness stress test for memcpy/memmove.
+ * stress_string.c - hard correctness stress test for the mem*
+ * string functions (memcpy/memmove/memset/memcmp).
  *
  * Link against the musl build under test, e.g.:
  *   <prefix>/bin/musl-gcc -O2 -static -o stress_string bench/stress_string.c
- * (plain host gcc also works, e.g. to test a standalone asm object
- * with renamed symbols).
+ * (plain host gcc also works, e.g. to test standalone asm objects
+ * with renamed symbols via -Dmemcpy=tm_memcpy -Dmemmove=tm_memmove
+ * -Dmemset=tm_memset -Dmemcmp=tm_memcmp).  The memset/memcmp checks
+ * below verify against analytically known contents/results with
+ * plain loops, never through the functions under test.
  *
  * Coverage:
  *  - memcpy/memmove, sizes 0..4096, src/dst offsets 0..63 (all pairs),
@@ -12,8 +16,19 @@
  *  - large sizes around the 256 KiB / 1 MiB boundaries;
  *  - memmove overlap: dst-src delta -128..+128 for all sizes 0..4096,
  *    plus large overlapping copies (incl. > 1 MiB backward path);
+ *  - memset: sizes 0..4096 x offsets 0..63 x fill bytes
+ *    {0x00, 0x80, 0xff, 0x5a}, return value, contents, left/right
+ *    canaries, int->unsigned char truncation, large sizes across
+ *    the 32 KiB ERMS threshold;
+ *  - memcmp: equality for sizes 0..4096 x all offset pairs 0..63;
+ *    single-byte differences at every position k for n <= 512
+ *    (sampled boundary positions above), checking the exact
+ *    unsigned-char difference; sign-boundary byte pairs
+ *    (0x00 vs 0xff, 0x7f vs 0x80, ...) at first/middle/last
+ *    positions;
  *  - guard pages: buffers flush against PROT_NONE pages on the left
- *    and on the right - any out-of-range read/write segfaults.
+ *    and on the right for all four functions - any out-of-range
+ *    read/write segfaults.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -255,6 +270,321 @@ static void test_guards(void)
 	printf("guard pages: cumulative %llu OK\n", test_count);
 }
 
+/* ---- memset ---- */
+
+static void test_memset_small(void)
+{
+	static const int vals[] = { 0x00, 0x80, 0xff, 0x5a };
+	unsigned char *win = dst_map + 8192;
+
+	for (size_t n = 0; n <= 4096; n++) {
+		for (size_t off = 0; off < 64; off++) {
+			unsigned char *d = win + off;
+			for (unsigned vi = 0; vi < 4; vi++) {
+				int v = vals[vi];
+				unsigned char want = (unsigned char)v;
+				for (size_t i = 0; i < n; i++)
+					d[i] = 0x11;
+				for (int i = 1; i <= 16; i++) {
+					d[-i] = 0xAA;
+					d[n + i - 1] = 0xAA;
+				}
+				if (memset(d, v, n) != d)
+					die("memset ret", (long)n, (long)off, (long)vi);
+				for (size_t i = 0; i < n; i++)
+					if (d[i] != want)
+						die("memset data", (long)n,
+						    (long)off, (long)i);
+				for (int i = 1; i <= 16; i++)
+					if (d[-i] != 0xAA || d[n + i - 1] != 0xAA)
+						die("memset canary", (long)n,
+						    (long)off, (long)vi);
+				test_count++;
+			}
+		}
+	}
+	printf("memset 0..4096 x off 0..63 x {00,80,ff,5a}: cumulative %llu OK\n",
+	       test_count);
+}
+
+static void test_memset_trunc(void)
+{
+	/* c is converted to unsigned char */
+	static const int cs[] = { 0x1a5, -1, 0x15a, -128, 0x100, 256 + 0x80 };
+	static const size_t sizes[] = {
+		0, 1, 2, 3, 4, 8, 16, 31, 32, 33, 64, 100, 256, 257, 1000
+	};
+	static const size_t offs[] = { 0, 1, 3, 31, 32, 63 };
+	unsigned char *win = dst_map + 8192;
+
+	for (unsigned si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+		for (unsigned oi = 0; oi < sizeof(offs) / sizeof(offs[0]); oi++) {
+			size_t n = sizes[si];
+			unsigned char *d = win + offs[oi];
+			for (unsigned ci = 0; ci < sizeof(cs) / sizeof(cs[0]); ci++) {
+				unsigned char want = (unsigned char)cs[ci];
+				if (memset(d, cs[ci], n) != d)
+					die("memset trunc ret", (long)n,
+					    (long)offs[oi], (long)ci);
+				for (size_t i = 0; i < n; i++)
+					if (d[i] != want)
+						die("memset trunc data", (long)n,
+						    (long)offs[oi], (long)i);
+				test_count++;
+			}
+		}
+	}
+	printf("memset int truncation: cumulative %llu OK\n", test_count);
+}
+
+static void test_memset_large(void)
+{
+	static const size_t sizes[] = {
+		32767, 32768, 32769, 65535, 65536, 65537, 100000,
+		262143, 262144, 262145, 524288,
+		1048575, 1048576, 1048577, 3000000
+	};
+	static const size_t offs[] = { 0, 1, 3, 31, 32, 63 };
+	static const int vals[] = { 0x00, 0x80, 0xff, 0x5a };
+
+	for (unsigned si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+		size_t n = sizes[si];
+		for (unsigned oi = 0; oi < sizeof(offs) / sizeof(offs[0]); oi++) {
+			unsigned char *d = dst_map + 8192 + offs[oi];
+			int v = vals[(si + oi) % 4];
+			unsigned char want = (unsigned char)v;
+			for (size_t i = 0; i < n; i++)
+				d[i] = 0x11;
+			for (int i = 1; i <= 16; i++) {
+				d[-i] = 0xAA;
+				d[n + i - 1] = 0xAA;
+			}
+			if (memset(d, v, n) != d)
+				die("memset large ret", (long)n, (long)offs[oi], 0);
+			for (size_t i = 0; i < n; i++)
+				if (d[i] != want)
+					die("memset large data", (long)n,
+					    (long)offs[oi], (long)i);
+			for (int i = 1; i <= 16; i++)
+				if (d[-i] != 0xAA || d[n + i - 1] != 0xAA)
+					die("memset large canary", (long)n,
+					    (long)offs[oi], 0);
+			test_count++;
+		}
+	}
+	printf("memset large (incl. 32 KiB ERMS boundary): cumulative %llu OK\n",
+	       test_count);
+}
+
+/* ---- memcmp ---- */
+
+static void test_memcmp_eq(void)
+{
+	for (size_t so = 0; so < 64; so++) {
+		for (size_t dso = 0; dso < 64; dso++) {
+			fill_pat(src_map + so, 0, 4096);
+			fill_pat(dst_map + dso, 0, 4096);
+			for (size_t n = 0; n <= 4096; n++) {
+				if (memcmp(src_map + so, dst_map + dso, n) != 0)
+					die("memcmp eq", (long)n, (long)so, (long)dso);
+				test_count++;
+			}
+		}
+	}
+	printf("memcmp eq 0..4096 x all offset pairs: cumulative %llu OK\n",
+	       test_count);
+}
+
+/* Buffers a/b hold identical pat() content except possibly the byte
+ * poked at k; expect the exact unsigned-char difference. */
+static void memcmp_diff_at(unsigned char *a, unsigned char *b, size_t n,
+			   size_t k, unsigned char x, unsigned char y, long off)
+{
+	unsigned char ox = a[k], oy = b[k];
+	int r, want;
+
+	a[k] = x;
+	b[k] = y;
+	r = memcmp(a, b, n);
+	want = (int)x - (int)y;
+	if (r != want)
+		die("memcmp diff", (long)n, off, (long)k);
+	a[k] = ox;
+	b[k] = oy;
+	test_count++;
+}
+
+static void test_memcmp_diff(void)
+{
+	static const size_t ks[] = {
+		0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33,
+		63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513,
+		1024, 2048
+	};
+
+	/* exhaustive single-position differences for n <= 512 */
+	for (size_t n = 1; n <= 512; n++) {
+		for (size_t off = 0; off < 64; off++) {
+			unsigned char *a = src_map + off;
+			unsigned char *b = dst_map + ((off + 13) & 63);
+			fill_pat(a, 0, n);
+			fill_pat(b, 0, n);
+			for (size_t k = 0; k < n; k++) {
+				unsigned char x = pat(k);
+				memcmp_diff_at(a, b, n, k, x,
+					       (unsigned char)(255u - x),
+					       (long)off);
+			}
+		}
+	}
+
+	/* sampled boundary positions for larger n */
+	for (size_t n = 513; n <= 4096; n++) {
+		for (size_t off = 0; off < 64; off++) {
+			unsigned char *a = src_map + off;
+			unsigned char *b = dst_map + ((off + 13) & 63);
+			fill_pat(a, 0, n);
+			fill_pat(b, 0, n);
+			for (unsigned ki = 0; ki < sizeof(ks) / sizeof(ks[0]); ki++) {
+				size_t k = ks[ki];
+				if (k >= n)
+					continue;
+				memcmp_diff_at(a, b, n, k, pat(k),
+					       (unsigned char)(255u - pat(k)),
+					       (long)off);
+			}
+			memcmp_diff_at(a, b, n, n - 2, pat(n - 2),
+				       (unsigned char)(255u - pat(n - 2)), (long)off);
+			memcmp_diff_at(a, b, n, n - 1, pat(n - 1),
+				       (unsigned char)(255u - pat(n - 1)), (long)off);
+		}
+	}
+	printf("memcmp single-byte diffs (exact unsigned result): cumulative %llu OK\n",
+	       test_count);
+}
+
+static void test_memcmp_sign(void)
+{
+	static const unsigned char pairs[][2] = {
+		{ 0x00, 0xff }, { 0xff, 0x00 }, { 0x7f, 0x80 }, { 0x80, 0x7f },
+		{ 0x00, 0x01 }, { 0x01, 0x00 }, { 0x80, 0x00 }, { 0x00, 0x80 },
+		{ 0xff, 0x7f }, { 0x7f, 0xff }
+	};
+	static const size_t sizes[] = {
+		1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33,
+		63, 64, 65, 127, 128, 129, 255, 256, 257, 512, 1000, 4096
+	};
+
+	for (unsigned pi = 0; pi < sizeof(pairs) / sizeof(pairs[0]); pi++) {
+		for (unsigned ni = 0; ni < sizeof(sizes) / sizeof(sizes[0]); ni++) {
+			size_t n = sizes[ni];
+			for (size_t off = 0; off < 64; off++) {
+				unsigned char *a = src_map + off;
+				unsigned char *b = dst_map + ((off + 29) & 63);
+				fill_pat(a, 0, n);
+				fill_pat(b, 0, n);
+				memcmp_diff_at(a, b, n, 0, pairs[pi][0],
+					       pairs[pi][1], (long)off);
+				memcmp_diff_at(a, b, n, n / 2, pairs[pi][0],
+					       pairs[pi][1], (long)off);
+				memcmp_diff_at(a, b, n, n - 1, pairs[pi][0],
+					       pairs[pi][1], (long)off);
+			}
+		}
+	}
+	printf("memcmp sign-boundary pairs: cumulative %llu OK\n", test_count);
+}
+
+/* Guard-page tests for memset (flush left/right) and memcmp
+ * (equal, differ-first, differ-last flush against the guards). */
+static void test_guards_memset_memcmp(void)
+{
+	static const size_t big_sizes[] = {
+		1000, 4096, 65536, 262143, 262144, 262145,
+		1048575, 1048576, 1048577
+	};
+	static const int vals[] = { 0x00, 0x80, 0xff, 0x5a };
+	size_t sizes_buf[600];
+	size_t nsizes = 0;
+	for (size_t n = 0; n <= 512; n++)
+		sizes_buf[nsizes++] = n;
+	for (unsigned i = 0; i < sizeof(big_sizes) / sizeof(big_sizes[0]); i++)
+		sizes_buf[nsizes++] = big_sizes[i];
+
+	for (unsigned si = 0; si < nsizes; si++) {
+		size_t n = sizes_buf[si];
+		int v = vals[si % 4];
+		unsigned char want = (unsigned char)v;
+		unsigned char *d;
+
+		if (n > src_usable || n > dst_usable)
+			continue;
+
+		/* memset flush left: guard immediately before dst */
+		d = dst_map;
+		for (size_t i = 0; i < n; i++)
+			d[i] = 0x11;
+		if (n > 0)
+			d[n] = 0xAA;
+		if (memset(d, v, n) != d)
+			die("guard memset-left ret", (long)n, 0, 0);
+		for (size_t i = 0; i < n; i++)
+			if (d[i] != want)
+				die("guard memset-left data", (long)n, 0, (long)i);
+		if (n > 0 && d[n] != 0xAA)
+			die("guard memset-left canary", (long)n, 0, 0);
+		test_count++;
+
+		/* memset flush right: guard immediately after dst+n */
+		d = dst_map + dst_usable - n;
+		for (size_t i = 0; i < n; i++)
+			d[i] = 0x11;
+		if (n > 0)
+			d[-1] = 0xAA;
+		if (memset(d, v, n) != d)
+			die("guard memset-right ret", (long)n, 1, 0);
+		for (size_t i = 0; i < n; i++)
+			if (d[i] != want)
+				die("guard memset-right data", (long)n, 1, (long)i);
+		if (n > 0 && d[-1] != 0xAA)
+			die("guard memset-right canary", (long)n, 1, 0);
+		test_count++;
+
+		/* memcmp both flush right: equal, differ at last byte */
+		{
+			unsigned char *a = src_map + src_usable - n;
+			unsigned char *b = dst_map + dst_usable - n;
+			fill_pat(a, 0, n);
+			fill_pat(b, 0, n);
+			if (memcmp(a, b, n) != 0)
+				die("guard memcmp-right eq", (long)n, 2, 0);
+			test_count++;
+			if (n > 0) {
+				unsigned char x = pat(n - 1);
+				memcmp_diff_at(a, b, n, n - 1, x,
+					       (unsigned char)(255u - x), -1);
+			}
+		}
+
+		/* memcmp both flush left: equal, differ at first byte */
+		{
+			unsigned char *a = src_map;
+			unsigned char *b = dst_map;
+			fill_pat(a, 0, n);
+			fill_pat(b, 0, n);
+			if (memcmp(a, b, n) != 0)
+				die("guard memcmp-left eq", (long)n, 3, 0);
+			test_count++;
+			if (n > 0) {
+				unsigned char x = pat(0);
+				memcmp_diff_at(a, b, n, 0, x,
+					       (unsigned char)(255u - x), -2);
+			}
+		}
+	}
+	printf("guards memset/memcmp: cumulative %llu OK\n", test_count);
+}
+
 int main(void)
 {
 	page_size = sysconf(_SC_PAGESIZE);
@@ -277,6 +607,13 @@ int main(void)
 	test_overlap_small();
 	test_overlap_large();
 	test_guards();
+	test_memset_small();
+	test_memset_trunc();
+	test_memset_large();
+	test_memcmp_eq();
+	test_memcmp_diff();
+	test_memcmp_sign();
+	test_guards_memset_memcmp();
 
 	printf("PASS: all %llu stress tests\n", test_count);
 	return 0;

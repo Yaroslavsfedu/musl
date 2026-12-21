@@ -81,7 +81,8 @@ See the header of `run_4way.sh` (`STOCK_REF`, `MUSL_UPSTREAM_URL`,
 ## Stress test (`stress_string.c`)
 
 `bench/stress_string.c` is a standalone correctness stress test for
-`memcpy`/`memmove` (not part of the timing pipeline):
+`memcpy`/`memmove`/`memset`/`memcmp` (not part of the timing
+pipeline):
 
 ```sh
 <prefix>/bin/musl-gcc -O2 -static -o stress_string bench/stress_string.c
@@ -90,10 +91,13 @@ See the header of `run_4way.sh` (`STOCK_REF`, `MUSL_UPSTREAM_URL`,
 
 It exhaustively covers sizes 0..4096 with all src/dst offset pairs
 0..63, memmove overlap deltas -128..+128 at every size, large
-overlapping copies (incl. the >1 MiB backward path), and buffers
-flush against `PROT_NONE` guard pages on both sides. It prints a
-PASS line with the total test count and exits non-zero on the first
-failure.
+overlapping copies (incl. the >1 MiB backward path), memset fill
+bytes {0x00, 0x80, 0xff, 0x5a} with canaries and int truncation,
+memcmp single-byte differences at every position (exact unsigned
+result, incl. 0x00-vs-0xff and 0x7f-vs-0x80 sign pairs), and buffers
+flush against `PROT_NONE` guard pages on both sides for all four
+functions. It prints a PASS line with the total test count and
+exits non-zero on the first failure.
 
 ## CI
 

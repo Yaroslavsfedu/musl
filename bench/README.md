@@ -1,0 +1,86 @@
+# bench/ — 4-way musl microbenchmarks
+
+Isolated from the library build: nothing under `bench/` is compiled by
+the top-level `Makefile`, and `make` / `make install` of musl are
+unaffected. Adding this directory does not change `libc.a`/`libc.so`
+(fork-Os still hashes to the plain default-build sha256).
+
+## Pipeline
+
+```sh
+bench/run_4way.sh            # builds 4 configs, runs benchmarks, renders plots
+python3 bench/plot_results.py bench/results/bench_results.json bench/results
+```
+
+`run_4way.sh` builds, in isolated directories under `bench/work/`:
+
+| config     | source                            | musl CFLAGS                | runner flags                    |
+|------------|-----------------------------------|----------------------------|---------------------------------|
+| stock-Os   | base commit (`STOCK_REF`)         | musl defaults (-Os based)  | `-O2`                           |
+| stock-O3v3 | base commit (`STOCK_REF`)         | `-O3 -march=x86-64-v3`     | `-O3 -march=x86-64-v3 -flto`    |
+| fork-Os    | current fork worktree             | musl defaults (-Os based)  | `-O2`                           |
+| fork-O3v3  | current fork worktree             | `-O3 -march=x86-64-v3`     | `-O3 -march=x86-64-v3 -flto`    |
+
+The stock source is extracted with `git archive $STOCK_REF`; if that
+commit is not present locally (e.g. shallow clone), it is cloned from
+`MUSL_UPSTREAM_URL` (default `https://git.musl-libc.org/musl.git`).
+CI uses `fetch-depth: 0`, so the fork's base commit is available.
+
+Outputs (`bench/results/`, git-ignored, uploaded as CI artifacts):
+`bench_results.json`, `memory_memcpy.png`, `memory_memset.png`,
+`memory_memmove.png`, `memory_memcmp.png`, `math.png`, `summary.md`
+(the summary is also printed to stdout by `plot_results.py`).
+
+## Runner (`bench_runner.c`)
+
+* Linked **statically against the tested build's `libc.a`** through
+  that build's installed `musl-gcc` wrapper (fallback: host gcc with
+  the installed `musl-gcc.specs`). The host glibc is never involved;
+  the runner additionally self-checks the musl-only `__libc_version`
+  symbol at link time (referencing it) and at run time (JSON field
+  `musl_selfcheck`), and `run_4way.sh` verifies with `nm`/`ldd` that
+  the binary is static and musl-linked.
+* Timing: serialized `rdtscp` (`cpuid; rdtscp; lfence`), TSC frequency
+  calibrated against `CLOCK_MONOTONIC`, one warmup batch, 7 reps,
+  min/median cycles/op; GB/s (memory) and Mops/s (math) derived from
+  the calibrated TSC rate.
+* Dead-code protection: results are accumulated into a sink that is
+  passed through `asm volatile` barriers and printed; math inputs are
+  generated at runtime (deterministic LCG), never compile-time
+  constants.
+* Correctness first: naive-reference checks for
+  `memcpy`/`memset`/`memmove` (incl. overlap)/`memcmp` over odd sizes
+  and offsets with canaries, plus math special-value sanity, run
+  before any timing; a failure exits non-zero.
+* Memory: `memcpy`, `memset`, `memmove`, `memcmp` at
+  16 B, 64 B, 256 B, 1 KiB, 4 KiB, 64 KiB, 1 MiB; aligned and
+  unaligned (+3) — buffers are reused across iterations, so small
+  sizes measure cache-resident throughput (identical method for all
+  configs, which is what an A/B comparison needs).
+* Math: `expf`, `tanhf`, `logf`, `sqrtf`, `sinf` over 65536 floats
+  (deterministic range [-10, 10], resp. (0, 100] for `logf`/`sqrtf`).
+
+## Why `-flto` is on the runner, not on musl
+
+musl cannot be built with `-flto` as-is (verified with GCC 12):
+a plain `-flto` library build fails to link `libc.so`
+(`undefined reference to _dlstart_c` from ldso asm), and
+`-ffat-lto-objects` objects fail the static runner link
+(`undefined reference to _start_c` from crt asm) — LTO renames the
+C symbols that musl's asm entry points reference. Fixing that means
+changing the library, which is out of scope for the bench. So the
+O3v3 configs build musl with `-O3 -march=x86-64-v3` and apply
+`-flto` to the runner link, where it is harmless (single TU).
+
+## Environment variables
+
+See the header of `run_4way.sh` (`STOCK_REF`, `MUSL_UPSTREAM_URL`,
+`BENCH_WORKDIR`, `BENCH_RESULTS_DIR`, `BENCH_*_CFLAGS`,
+`BENCH_*_RUNNER_FLAGS`, `PYTHON`, `JOBS`, `BENCH_SKIP_CPU_CHECK`).
+
+## CI
+
+`.github/workflows/benchmark.yml` runs on push/PR (ubuntu-latest,
+CPU AVX2/FMA/BMI2 check, `gcc` + `python3-matplotlib`), executes
+`bench/run_4way.sh`, publishes `summary.md` to `$GITHUB_STEP_SUMMARY`
+and uploads `bench/results/` as an artifact.

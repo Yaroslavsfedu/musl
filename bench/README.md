@@ -99,6 +99,31 @@ flush against `PROT_NONE` guard pages on both sides for all four
 functions. It prints a PASS line with the total test count and
 exits non-zero on the first failure.
 
+## Exhaustive math verification (`stress_math.c`)
+
+`bench/stress_math.c` verifies `expf`/`tanhf` over **all 2^32
+float bit patterns** (attestation tool, not a CI test — a full
+run takes ~1 minute):
+
+```sh
+<prefix>/bin/musl-gcc -O2 -static -pthread -o stress_math bench/stress_math.c
+./stress_math
+```
+
+For every finite pattern it compares the result against the
+double-precision libm reference `exp((double)x)` /
+`tanh((double)x)` and measures the error as
+`|result - exact| / ulp_float(exact)` (spacing of floats around
+the correctly rounded value, `2^-149` in the subnormal range).
+It also checks the IEEE-754 specials: quiet NaN propagation,
+`expf(+Inf)=+Inf`, `expf(-Inf)=+0`, `tanhf(+-Inf)=+-1`,
+`expf(+-0)=1` and `tanhf(-0)=-0` sign preservation. The range
+is split across threads (`STRESS_MATH_THREADS` overrides the
+count). Exit status is non-zero if any pattern reaches
+`>= 1.0` ULP error or a special case is mishandled; the
+measured maxima for the AVX2/FMA implementations are
+~0.50004 ULP (expf) and ~0.50008 ULP (tanhf).
+
 ## CI
 
 `.github/workflows/benchmark.yml` runs on push/PR (ubuntu-latest,

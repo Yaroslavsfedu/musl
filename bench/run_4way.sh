@@ -8,15 +8,22 @@
 #   stock-Os    upstream base commit, musl default flags (-Os based)
 #   stock-O3v3  upstream base commit, CFLAGS="-O3 -march=x86-64-v3"
 #   fork-Os     current fork HEAD/worktree, musl default flags
-#   fork-O3v3   current fork HEAD/worktree, CFLAGS="-O3 -march=x86-64-v3"
+#   fork-O3v3   current fork HEAD/worktree, CFLAGS="-O3 -march=x86-64-v3
+#               -flto -ffat-lto-objects" (fully LTO-built library)
 #
-# The bench runner itself is compiled with -O2 for the Os configs and
-# with "-O3 -march=x86-64-v3 -flto" for the O3v3 configs.  -flto is
-# applied to the runner, NOT to musl itself: musl cannot be LTO-built
-# (verified: a plain -flto build fails to link libc.so with
-# undefined _dlstart_c, and fat LTO objects fail the static runner
-# link with undefined _start_c - the ldso/crt asm references C
-# symbols that LTO renames).  See bench/README.md.
+# The bench runner is compiled with -O2 for the Os configs and with
+# "-O3 -march=x86-64-v3 -flto" for stock-O3v3.  fork-O3v3 additionally
+# LTO-builds musl itself (-flto -ffat-lto-objects, possible since the
+# __used__/__externally_visible__ annotations on the asm-referenced
+# entry points _start_c/_dlstart_c/__dls2; the unpatched stock sources
+# fail to link libc.so with -flto, hence stock-O3v3 stays non-LTO).
+# Its runner is compiled with "-flto -fno-builtin": GCC's LTO plugin
+# omits undefined references to built-in functions (printf, malloc,
+# ...) from slim objects' IR symbol tables, so the linker would not
+# extract the members defining them from an LTO-built archive;
+# -fno-builtin on the runner translation unit only (the measured
+# library entry points are called the same way) restores extraction.
+# See bench/README.md.
 #
 # Environment overrides:
 #   STOCK_REF            base commit for "stock" (default: the fork's
@@ -29,9 +36,13 @@
 #                        i.e. musl's own defaults; this also keeps the
 #                        fork-Os libc.a sha256 identical to a plain
 #                        default build of HEAD)
-#   BENCH_O3_CFLAGS      CFLAGS for the O3v3 musl builds
+#   BENCH_O3_CFLAGS      CFLAGS for the stock-O3v3 musl build
 #                        (default: -O3 -march=x86-64-v3)
-#   BENCH_OS_RUNNER_FLAGS / BENCH_O3_RUNNER_FLAGS
+#   BENCH_FORK_O3_CFLAGS CFLAGS for the fork-O3v3 musl build
+#                        (default: -O3 -march=x86-64-v3 -flto
+#                         -ffat-lto-objects)
+#   BENCH_OS_RUNNER_FLAGS / BENCH_O3_RUNNER_FLAGS /
+#   BENCH_FORK_O3_RUNNER_FLAGS
 #   PYTHON               python3 to use (default: python3)
 #   JOBS                 parallel make jobs (default: nproc)
 #   BENCH_SKIP_CPU_CHECK=1   skip the AVX2/FMA/BMI2 host check
@@ -50,6 +61,8 @@ OS_CFLAGS="${BENCH_OS_CFLAGS:-}"
 O3_CFLAGS="${BENCH_O3_CFLAGS:--O3 -march=x86-64-v3}"
 OS_RUNNER_FLAGS="${BENCH_OS_RUNNER_FLAGS:--O2}"
 O3_RUNNER_FLAGS="${BENCH_O3_RUNNER_FLAGS:--O3 -march=x86-64-v3 -flto}"
+FORK_O3_CFLAGS="${BENCH_FORK_O3_CFLAGS:--O3 -march=x86-64-v3 -flto -ffat-lto-objects}"
+FORK_O3_RUNNER_FLAGS="${BENCH_FORK_O3_RUNNER_FLAGS:--O3 -march=x86-64-v3 -flto -fno-builtin}"
 
 log() { printf '\n=== %s ===\n' "$*"; }
 
@@ -93,7 +106,12 @@ build_and_bench() {
 	local cdir="$WORK/$label"
 
 	log "$label (musl CFLAGS='${musl_cflags:-<musl defaults>}', runner '${runner_flags}')"
-	mkdir -p "$bdir" "$cdir"
+	# Always build from a clean tree: make does not track CFLAGS
+	# changes, and some object dependencies are incomplete (e.g.
+	# Scrt1.o vs crt1.c), so incremental reuse across flag changes
+	# or source edits could silently test stale objects.
+	rm -rf "$bdir" "$prefix"
+	mkdir -p "$bdir" "$cdir" "$prefix"
 
 	# shellcheck disable=SC2086
 	(cd "$bdir" \
@@ -163,7 +181,7 @@ main() {
 	build_and_bench "stock-Os"   "$stock_src" "$OS_CFLAGS"  "$OS_RUNNER_FLAGS"
 	build_and_bench "stock-O3v3" "$stock_src" "$O3_CFLAGS"  "$O3_RUNNER_FLAGS"
 	build_and_bench "fork-Os"    "$ROOT"      "$OS_CFLAGS"  "$OS_RUNNER_FLAGS"
-	build_and_bench "fork-O3v3"  "$ROOT"      "$O3_CFLAGS"  "$O3_RUNNER_FLAGS"
+	build_and_bench "fork-O3v3"  "$ROOT"      "$FORK_O3_CFLAGS"  "$FORK_O3_RUNNER_FLAGS"
 
 	merge_results
 

@@ -1712,7 +1712,7 @@ static void install_new_tls(void)
  * linker itself, but some of the relocations performed may need to be
  * replaced later due to copy relocations in the main program. */
 
-hidden void __dls2(unsigned char *base, size_t *sp)
+hidden __attribute__((__used__, __externally_visible__)) void __dls2(unsigned char *base, size_t *sp)
 {
 	size_t *auxv;
 	for (auxv=sp+1+*sp+1; *auxv; auxv++);

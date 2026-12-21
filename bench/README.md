@@ -19,7 +19,7 @@ python3 bench/plot_results.py bench/results/bench_results.json bench/results
 | stock-Os   | base commit (`STOCK_REF`)         | musl defaults (-Os based)  | `-O2`                           |
 | stock-O3v3 | base commit (`STOCK_REF`)         | `-O3 -march=x86-64-v3`     | `-O3 -march=x86-64-v3 -flto`    |
 | fork-Os    | current fork worktree             | musl defaults (-Os based)  | `-O2`                           |
-| fork-O3v3  | current fork worktree             | `-O3 -march=x86-64-v3`     | `-O3 -march=x86-64-v3 -flto`    |
+| fork-O3v3  | current fork worktree             | `-O3 -march=x86-64-v3 -flto -ffat-lto-objects` | `-O3 -march=x86-64-v3 -flto -fno-builtin` |
 
 The stock source is extracted with `git archive $STOCK_REF`; if that
 commit is not present locally (e.g. shallow clone), it is cloned from
@@ -61,17 +61,46 @@ Outputs (`bench/results/`, git-ignored, uploaded as CI artifacts):
   65536 floats (deterministic range [-10, 10], resp. (0, 100] for
   `logf`/`sqrtf`).
 
-## Why `-flto` is on the runner, not on musl
+## Building musl itself with `-flto`
 
-musl cannot be built with `-flto` as-is (verified with GCC 12):
-a plain `-flto` library build fails to link `libc.so`
-(`undefined reference to _dlstart_c` from ldso asm), and
-`-ffat-lto-objects` objects fail the static runner link
-(`undefined reference to _start_c` from crt asm) — LTO renames the
-C symbols that musl's asm entry points reference. Fixing that means
-changing the library, which is out of scope for the bench. So the
-O3v3 configs build musl with `-O3 -march=x86-64-v3` and apply
-`-flto` to the runner link, where it is harmless (single TU).
+musl builds with a global `-flto` requires the asm-referenced
+C entry points to be marked
+`__attribute__((__used__, __externally_visible__))` (they remain
+`hidden`, so `nm -D` on `libc.so` is unchanged): without it, GCC's
+LTO whole-program analysis cannot see the references from the
+top-level asm stubs in `arch/x86_64/crt_arch.h` and privatizes
+(eliminates/renames) the definitions, giving `undefined
+reference to _dlstart_c` (ldso), `_start_c` (crt) and `__dls2` at
+link time. The annotated symbols are `_start_c` (`crt/crt1.c`,
+also `crt/Scrt1.c` via inclusion), `_dlstart_c` (`ldso/dlstart.c`,
+also used as `_start_c` in `crt/rcrt1.c`) and `__dls2`
+(`ldso/dynlink.c`, `crt/rcrt1.c`). Other asm-to-C references
+(`__cancel`, `__dlsym`, `__sigsetjmp_tail`, the `__math_*`
+helpers) cross translation-unit boundaries and survive LTO
+without annotations, as verified by link tests.
+
+The fork-O3v3 config therefore LTO-builds the library
+(`-flto -ffat-lto-objects`, so `libc.a` works with both plain and
+LTO final links, and `libc.so` links with pure `-flto` too).
+stock-O3v3 deliberately stays non-LTO: the unpatched base sources
+cannot be LTO-built at all (that is precisely the bug fixed by
+the annotations), so no like-for-like LTO stock baseline exists;
+the fork-O3v3 deltas thus include the effect of LTO on the C
+parts on top of the asm implementations, which dominate.
+
+One GCC limitation remains for *application* objects linked with
+`-flto` against an LTO-built archive: the LTO plugin omits
+undefined references to built-in functions (`printf`, `malloc`,
+`free`, `puts`, ...) from slim objects' IR symbol tables, so the
+linker does not extract the archive members defining them
+(`undefined reference to printf` etc. from the program's
+`.text.startup`). Compiling the application with `-fno-builtin`
+(or linking `--whole-archive`) avoids it; the bench runner uses
+`-fno-builtin` in fork-O3v3 for this reason (runner only — the
+measured library entry points are called identically). With
+`-ffat-lto-objects` the archive also links plainly without
+`-flto`, which is how the Os configurations consume it
+conceptually (they use their own non-LTO builds).
 
 ## Environment variables
 

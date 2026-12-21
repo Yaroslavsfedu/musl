@@ -18,7 +18,7 @@
 	*(fp) = static_func_ptr; } while(0)
 #endif
 
-hidden void _dlstart_c(size_t *sp, size_t *dynv)
+hidden __attribute__((__used__, __externally_visible__)) void _dlstart_c(size_t *sp, size_t *dynv)
 {
 	size_t i, aux[AUX_CNT], dyn[DYN_CNT];
 	size_t *rel, rel_size, base;

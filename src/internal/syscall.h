@@ -201,46 +201,6 @@ static inline long __alt_socketcall(int sys, int sock, int cp, syscall_arg_t a, 
 #define SYS_sendfile SYS_sendfile64
 #endif
 
-#ifdef SYS_timer_settime32
-#define SYS_timer_settime SYS_timer_settime32
-#endif
-
-#ifdef SYS_timer_gettime32
-#define SYS_timer_gettime SYS_timer_gettime32
-#endif
-
-#ifdef SYS_timerfd_settime32
-#define SYS_timerfd_settime SYS_timerfd_settime32
-#endif
-
-#ifdef SYS_timerfd_gettime32
-#define SYS_timerfd_gettime SYS_timerfd_gettime32
-#endif
-
-#ifdef SYS_clock_settime32
-#define SYS_clock_settime SYS_clock_settime32
-#endif
-
-#ifdef SYS_clock_gettime32
-#define SYS_clock_gettime SYS_clock_gettime32
-#endif
-
-#ifdef SYS_clock_getres_time32
-#define SYS_clock_getres SYS_clock_getres_time32
-#endif
-
-#ifdef SYS_clock_nanosleep_time32
-#define SYS_clock_nanosleep SYS_clock_nanosleep_time32
-#endif
-
-#ifdef SYS_gettimeofday_time32
-#define SYS_gettimeofday SYS_gettimeofday_time32
-#endif
-
-#ifdef SYS_settimeofday_time32
-#define SYS_settimeofday SYS_settimeofday_time32
-#endif
-
 /* Ensure that the plain syscall names are defined even for "time64-only"
  * archs. These facilitate callers passing null time arguments, and make
  * tests for establishing which to use/fallback-to more consistent when

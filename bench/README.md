@@ -78,6 +78,23 @@ See the header of `run_4way.sh` (`STOCK_REF`, `MUSL_UPSTREAM_URL`,
 `BENCH_WORKDIR`, `BENCH_RESULTS_DIR`, `BENCH_*_CFLAGS`,
 `BENCH_*_RUNNER_FLAGS`, `PYTHON`, `JOBS`, `BENCH_SKIP_CPU_CHECK`).
 
+## Stress test (`stress_string.c`)
+
+`bench/stress_string.c` is a standalone correctness stress test for
+`memcpy`/`memmove` (not part of the timing pipeline):
+
+```sh
+<prefix>/bin/musl-gcc -O2 -static -o stress_string bench/stress_string.c
+./stress_string
+```
+
+It exhaustively covers sizes 0..4096 with all src/dst offset pairs
+0..63, memmove overlap deltas -128..+128 at every size, large
+overlapping copies (incl. the >1 MiB backward path), and buffers
+flush against `PROT_NONE` guard pages on both sides. It prints a
+PASS line with the total test count and exits non-zero on the first
+failure.
+
 ## CI
 
 `.github/workflows/benchmark.yml` runs on push/PR (ubuntu-latest,

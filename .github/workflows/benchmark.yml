@@ -1,0 +1,288 @@
+# Continuous performance comparison between this fork and upstream musl.
+#
+# The job builds the fork and kraj/musl into isolated prefixes, compiles a
+# single static C benchmark (bench/runner.c from the fork, or a built-in
+# fallback stub) against each with -static -nostdinc, runs it repeatedly and
+# publishes a Markdown comparison table to the workflow summary.
+name: benchmark
+
+on:
+  push:
+    # The fork tracks upstream on kraj/master; plain master is kept as well.
+    branches: ["master", "kraj/master"]
+  pull_request:
+    branches: ["master", "kraj/master"]
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "kraj/musl branch to benchmark against"
+        required: false
+        default: "kraj/master"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_REPO: https://github.com/kraj/musl.git
+  UPSTREAM_REF: ${{ github.event.inputs.upstream_ref || 'kraj/master' }}
+  BENCH_REPS: "3" # runs per binary; the report keeps the best time
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential python3
+
+      - name: Prepare workspace
+        run: |
+          build_dir="${RUNNER_TEMP}/musl-bench"
+          rm -rf "${build_dir}"
+          mkdir -p "${build_dir}"
+          {
+            echo "BUILD_DIR=${build_dir}"
+            echo "UPSTREAM_SRC=${build_dir}/upstream"
+            echo "FORK_PREFIX=${build_dir}/fork-prefix"
+            echo "UPSTREAM_PREFIX=${build_dir}/upstream-prefix"
+            echo "BENCH_DIR=${build_dir}/bench"
+          } >> "${GITHUB_ENV}"
+
+      - name: Clone upstream (kraj/musl)
+        run: |
+          git clone --depth 1 --branch "${UPSTREAM_REF}" "${UPSTREAM_REPO}" "${UPSTREAM_SRC}"
+
+      - name: Build fork musl
+        run: |
+          ./configure --prefix="${FORK_PREFIX}" --disable-shared
+          make -j"$(nproc)"
+          make install
+
+      - name: Build upstream musl
+        run: |
+          cd "${UPSTREAM_SRC}"
+          ./configure --prefix="${UPSTREAM_PREFIX}" --disable-shared
+          make -j"$(nproc)"
+          make install
+
+      - name: Provide benchmark source
+        run: |
+          mkdir -p "${BENCH_DIR}"
+          src="${GITHUB_WORKSPACE}/bench/runner.c"
+          if [ -f "${src}" ]; then
+            cp "${src}" "${BENCH_DIR}/runner.c"
+            echo "Using bench/runner.c from the fork."
+            exit 0
+          fi
+          echo "bench/runner.c not found; using the built-in fallback stub."
+          cat > "${BENCH_DIR}/runner.c" <<'STUB_EOF'
+          /* Fallback micro-benchmark used when the fork does not ship
+           * bench/runner.c.  It measures the per-call cost (nanoseconds) of a
+           * handful of hot libc routines so the fork can be compared against
+           * upstream out of the box.  Add a real bench/runner.c for
+           * function-specific tuning.
+           *
+           * Output format (one line per routine):   <name> <ns-per-call>
+           *
+           * The workflow builds this with -O2 -fno-builtin -static -nostdinc
+           * so the calls really land in the musl under test instead of being
+           * inlined by the compiler.
+           */
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <time.h>
+
+          #define ITERS 100000
+
+          static unsigned long long now_ns(void)
+          {
+              struct timespec ts;
+
+              clock_gettime(CLOCK_MONOTONIC, &ts);
+              return (unsigned long long)ts.tv_sec * 1000000000ULL +
+                     (unsigned long long)ts.tv_nsec;
+          }
+
+          static volatile unsigned long long sink;
+
+          static char src[4096];
+          static char src2[4096];
+          static char dst[8192];
+
+          #define TIME(name, stmt) do { \
+              unsigned long long t0 = now_ns(); \
+              int i; \
+              for (i = 0; i < ITERS; i++) { stmt; } \
+              unsigned long long t1 = now_ns(); \
+              printf("%s %llu\n", name, (t1 - t0) / ITERS); \
+          } while (0)
+
+          int main(void)
+          {
+              memset(src, 'a', sizeof(src) - 1);
+              src[sizeof(src) - 1] = '\0';
+              memcpy(src2, src, sizeof(src));
+
+              TIME("strlen",  sink += (unsigned long)strlen(src));
+              TIME("strcmp",  sink += (unsigned long)strcmp(src, src2));
+              TIME("strcpy",  strcpy(dst, src));
+              TIME("strcat",  (dst[0] = '\0', strcat(dst, src)));
+              TIME("strchr",  sink += (unsigned long)(strchr(src, 'a') != NULL));
+              TIME("memcmp",  sink += (unsigned long)memcmp(src, src2, 2048));
+              TIME("memchr",  sink += (unsigned long)(memchr(src, 'a', 2048) != NULL));
+              TIME("memcpy",  memcpy(dst, src, 2048));
+              TIME("memmove", memmove(dst, src, 2048));
+              TIME("memset",  memset(dst, 'c', 2048));
+              TIME("malloc",  { void *p = malloc(128); free(p); });
+
+              return (int)(sink & 1u);
+          }
+          STUB_EOF
+
+      - name: Compile benchmark against both musl builds
+        run: |
+          set -eu
+          compile_bench() {
+              variant="$1"
+              prefix="$2"
+              echo "Compiling benchmark against ${variant} musl..."
+              "${prefix}/bin/musl-gcc" -O2 -fno-builtin \
+                  -static -nostdinc -I"${prefix}/include" \
+                  -o "${BENCH_DIR}/bench-${variant}" \
+                  "${BENCH_DIR}/runner.c"
+          }
+          compile_bench upstream "${UPSTREAM_PREFIX}"
+          compile_bench fork "${FORK_PREFIX}"
+
+      - name: Run benchmarks
+        run: |
+          set -eu
+          : > "${BENCH_DIR}/results-upstream.txt"
+          : > "${BENCH_DIR}/results-fork.txt"
+          for i in $(seq 1 "${BENCH_REPS}"); do
+              echo "repetition ${i}/${BENCH_REPS}"
+              "${BENCH_DIR}/bench-upstream" >> "${BENCH_DIR}/results-upstream.txt"
+              "${BENCH_DIR}/bench-fork"     >> "${BENCH_DIR}/results-fork.txt"
+          done
+          echo "--- upstream results ---"
+          cat "${BENCH_DIR}/results-upstream.txt"
+          echo "--- fork results ---"
+          cat "${BENCH_DIR}/results-fork.txt"
+
+      - name: Generate report
+        run: |
+          cat > "${BENCH_DIR}/compare.py" <<'PY_EOF'
+          #!/usr/bin/env python3
+          """Compare fork vs upstream musl benchmark results.
+
+          Reads two result files (one per musl build), keeps the best (minimum)
+          per-call time for each routine across repetitions, computes the
+          percentage delta of the fork relative to upstream and appends a
+          Markdown table to $GITHUB_STEP_SUMMARY.
+          """
+          import os
+          import sys
+
+
+          def load_best(path):
+              best = {}
+              try:
+                  with open(path, "r", encoding="utf-8") as fh:
+                      for line in fh:
+                          parts = line.split()
+                          if len(parts) < 2:
+                              continue
+                          try:
+                              ns = float(parts[1])
+                          except ValueError:
+                              continue
+                          name = parts[0]
+                          if name not in best or ns < best[name]:
+                              best[name] = ns
+              except FileNotFoundError:
+                  pass
+              return best
+
+
+          def main():
+              if len(sys.argv) != 3:
+                  print("usage: compare.py <upstream.txt> <fork.txt>", file=sys.stderr)
+                  return 2
+
+              upstream = load_best(sys.argv[1])
+              fork = load_best(sys.argv[2])
+              names = sorted(set(upstream) | set(fork))
+
+              faster = slower = 0
+              rows = []
+              for name in names:
+                  u = upstream.get(name)
+                  f = fork.get(name)
+                  if u is None or f is None or u <= 0:
+                      rows.append((name, u, f, None, "n/a"))
+                      continue
+                  delta = (f - u) / u * 100.0
+                  if delta < 0:
+                      faster += 1
+                      tag = "faster"
+                  elif delta > 0:
+                      slower += 1
+                      tag = "slower"
+                  else:
+                      tag = "same"
+                  rows.append((name, u, f, delta, tag))
+
+              out = []
+              out.append("## musl benchmark: fork vs upstream (kraj/musl)")
+              out.append("")
+              out.append(
+                  "Per-call cost in nanoseconds (lower is better). A negative delta "
+                  "means the fork is faster than upstream. "
+                  f"**{faster} faster / {slower} slower**."
+              )
+              out.append("")
+              out.append("| function | upstream (ns) | fork (ns) | delta |")
+              out.append("| --- | ---: | ---: | ---: |")
+              for name, u, f, delta, tag in rows:
+                  us = f"{u:.1f}" if u is not None else "n/a"
+                  fs = f"{f:.1f}" if f is not None else "n/a"
+                  ds = "n/a" if delta is None else f"{delta:+.2f}%"
+                  out.append(f"| {name} | {us} | {fs} | {ds} ({tag}) |")
+              report = "\n".join(out)
+
+              print(report)
+
+              summary = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary:
+                  with open(summary, "a", encoding="utf-8") as fh:
+                      fh.write(report + "\n")
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY_EOF
+          python3 "${BENCH_DIR}/compare.py" \
+            "${BENCH_DIR}/results-upstream.txt" \
+            "${BENCH_DIR}/results-fork.txt"
+
+      - name: Upload raw results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: |
+            ${{ env.BENCH_DIR }}/results-upstream.txt
+            ${{ env.BENCH_DIR }}/results-fork.txt
+          if-no-files-found: warn
+          retention-days: 14
